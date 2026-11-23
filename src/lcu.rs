@@ -151,3 +151,13 @@ pub async fn set_availability(client: &Client, conn: &LcuConnection, avail: &str
 pub async fn set_invisible(client: &Client, conn: &LcuConnection, invisible: bool) -> Result<()> {
     set_availability(client, conn, if invisible { "offline" } else { "chat" }).await
 }
+
+/// 读取当前在线状态（availability），用于检测客户端是否把隐身重置回在线。
+pub async fn get_availability(client: &Client, conn: &LcuConnection) -> Result<String> {
+    let v = lcu_request(client, conn, "GET", "/lol-chat/v1/me", None).await?;
+    Ok(v
+        .get("availability")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string())
+}

@@ -13,7 +13,9 @@ use crate::models::{ActionState, BackendMsg, GuiMsg, Hero, LcuConnection};
 use crate::utils::{load_settings, save_settings_to_disk};
 
 use champ_select::handle_champ_select;
-use flow::{decline_ready_check, handle_end_of_game, handle_lobby, handle_ready_check};
+use flow::{
+    decline_ready_check, enforce_invisible, handle_end_of_game, handle_lobby, handle_ready_check,
+};
 
 pub async fn run_backend(
     tx: crossbeam_channel::Sender<GuiMsg>,
@@ -34,6 +36,8 @@ pub async fn run_backend(
     let mut played_again = false;
     let mut queue_timer: Option<Instant> = None;
     let mut last_bench_ids: Vec<i32> = Vec::new();
+    // 隐身漂移复查计时：None 表示下一 tick 立即复查（连接/阶段切换后）。
+    let mut invis_check: Option<Instant> = None;
 
     // Action Tracking (ActionID -> State)
     let mut handled_actions: HashMap<i64, ActionState> = HashMap::new();
@@ -172,6 +176,8 @@ pub async fn run_backend(
         let phase = phase_val.as_str().unwrap_or("None").to_string();
         if phase != last_phase {
             last_phase = phase.clone();
+            // 阶段切换（尤其回大厅/重建房间）是客户端重置在线状态的高发点，立即复查隐身
+            invis_check = None;
             tx.send(GuiMsg::Log(format!("状态: {}", phase))).unwrap();
             
             // 发送阶段更新到 GUI
@@ -232,6 +238,16 @@ pub async fn run_backend(
                 handle_lobby(&client, &conn, &settings, &tx, &mut queue_timer).await;
             }
             _ => {}
+        }
+
+        // 隐身持续生效：客户端会在回大厅 / 重建房间 / 聊天重连时把 availability
+        // 重置为 chat，导致游戏结束后"掉隐身"。周期检测漂移并重新置 offline；
+        // 阶段切换后 invis_check=None 会立即复查。不受暂停接管影响。
+        if settings.invisible
+            && invis_check.map_or(true, |t| t.elapsed() >= Duration::from_secs(3))
+        {
+            invis_check = Some(Instant::now());
+            enforce_invisible(&client, &conn, &tx).await;
         }
 
         tokio::time::sleep(loop_delay).await;
