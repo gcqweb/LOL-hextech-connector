@@ -4,14 +4,22 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-eframe = "0.29"
-egui = "0.29"
-reqwest = { version = "0.12", features = ["blocking", "json", "rustls-tls"] }
+# 显式关闭默认特性：eframe 默认带 wgpu，这里只要 Glow；reqwest 默认带 system-proxy，
+# 开启后 LCU 的 127.0.0.1 请求会被系统代理劫持。
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.38"
+reqwest = { version = "0.13", default-features = false, features = [
+    "blocking",
+    "json",
+    "native-tls",
+    "http2",
+    "charset",
+] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sysinfo = "0.32"
-base64 = "0.22"
+sysinfo = "0.40"
+base64 = "0.23"
 anyhow = "1.0"
 crossbeam-channel = "0.5"
 chrono = "0.4"

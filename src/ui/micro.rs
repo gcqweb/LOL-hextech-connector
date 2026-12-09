@@ -24,6 +24,7 @@ enum MicroIcon {
     Restore,
     Min,
     Close,
+    Pin,
 }
 
 fn micro_icon_button(
@@ -35,7 +36,7 @@ fn micro_icon_button(
 ) -> egui::Response {
     let resp = ui.interact(
         rect,
-        egui::Id::new(("micro_icon", kind as u8)),
+        egui::Id::unique(("micro_icon", kind as u8)),
         egui::Sense::click(),
     );
     let bg = if resp.hovered() {
@@ -44,7 +45,7 @@ fn micro_icon_button(
         Color32::TRANSPARENT
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, 3.0, bg);
+    painter.rect_filled(rect, corner_f(3.0), bg);
     let c = rect.center();
     let stroke = egui::Stroke::new(1.4, if resp.hovered() { Color32::WHITE } else { fg });
     match kind {
@@ -61,6 +62,29 @@ fn micro_icon_button(
             );
             painter.line_segment(
                 [egui::pos2(c.x - 4.5, c.y + 4.5), egui::pos2(c.x + 4.5, c.y - 4.5)],
+                stroke,
+            );
+        }
+        MicroIcon::Pin => {
+            // 图钉：顶部横梁 + 针身 + 针尖
+            painter.line_segment(
+                [egui::pos2(c.x - 4.5, c.y - 4.5), egui::pos2(c.x + 4.5, c.y - 4.5)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x - 2.5, c.y - 4.5), egui::pos2(c.x - 2.5, c.y + 1.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x + 2.5, c.y - 4.5), egui::pos2(c.x + 2.5, c.y + 1.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x - 4.0, c.y + 1.0), egui::pos2(c.x + 4.0, c.y + 1.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x, c.y + 1.0), egui::pos2(c.x, c.y + 5.5)],
                 stroke,
             );
         }
@@ -89,12 +113,12 @@ impl HexApp {
         title_bar_rect: egui::Rect,
     ) {
         ui.style_mut().interaction.selectable_labels = false;
-        let right_w = 62.0;
+        let right_w = 88.0;
         let right_rect = egui::Rect::from_min_max(
             egui::pos2(title_bar_rect.max.x - right_w, title_bar_rect.min.y),
             title_bar_rect.max,
         );
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
             let cy = right_rect.center().y;
             let close_rect = egui::Rect::from_min_size(
                 egui::pos2(right_rect.max.x - 28.0, cy - 11.0),
@@ -102,6 +126,10 @@ impl HexApp {
             );
             let min_rect = egui::Rect::from_min_size(
                 egui::pos2(close_rect.min.x - 26.0, cy - 11.0),
+                egui::vec2(22.0, 22.0),
+            );
+            let pin_rect = egui::Rect::from_min_size(
+                egui::pos2(min_rect.min.x - 26.0, cy - 11.0),
                 egui::vec2(22.0, 22.0),
             );
             if micro_icon_button(
@@ -127,12 +155,36 @@ impl HexApp {
             {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
+            let pin_fg = if self.settings.always_on_top {
+                Color32::from_rgb(220, 190, 120)
+            } else {
+                Color32::from_gray(200)
+            };
+            if self.settings.always_on_top {
+                ui.painter().rect_filled(
+                    pin_rect,
+                    corner_f(3.0),
+                    Color32::from_rgba_unmultiplied(220, 190, 120, 30),
+                );
+            }
+            if micro_icon_button(
+                ui,
+                pin_rect,
+                MicroIcon::Pin,
+                pin_fg,
+                Color32::from_rgb(40, 55, 70),
+            )
+            .clicked()
+            {
+                self.settings.always_on_top = !self.settings.always_on_top;
+                self.trigger_save();
+            }
         });
         let left_rect = egui::Rect::from_min_max(
             title_bar_rect.min + egui::vec2(4.0, 0.0),
             egui::pos2(title_bar_rect.max.x - right_w - 2.0, title_bar_rect.max.y),
         );
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add_space(2.0);
                 let (slot, _) =
@@ -163,10 +215,10 @@ impl HexApp {
         let micro_w = 220.0;
         let inner_w = micro_w - 12.0;
         ui.set_width(micro_w);
-        let frame = egui::Frame::none()
+        let frame = egui::Frame::new()
             .fill(Color32::from_rgb(10, 25, 40))
-            .inner_margin(6.0)
-            .rounding(4.0)
+            .inner_margin(5.0)
+            .corner_radius(corner(4))
             .stroke(egui::Stroke::new(1.0, Color32::from_rgb(120, 90, 40)));
         frame.show(ui, |ui| {
             ui.set_width(inner_w);
@@ -186,7 +238,7 @@ impl HexApp {
             };
             let centered = egui::Layout::top_down(egui::Align::Center);
             // 第一行左：暂停接管胶囊（文本居中）
-            ui.allocate_new_ui(
+            ui.scope_builder(
                 egui::UiBuilder::new().max_rect(cell_rect(0.0, 0.0)).layout(centered),
                 |ui| {
                     let (label, base, fg) = if self.settings.pause_all {
@@ -204,7 +256,7 @@ impl HexApp {
                     };
                     if state_pill(
                         ui,
-                        egui::RichText::new(label).size(11.5).strong().color(fg),
+                        egui::RichText::new(label).color(fg),
                         base,
                         egui::vec2(col_w, 18.0),
                     )
@@ -216,7 +268,7 @@ impl HexApp {
                 },
             );
             // 第一行右：自动接受
-            ui.allocate_new_ui(
+            ui.scope_builder(
                 egui::UiBuilder::new().max_rect(cell_rect(1.0, 0.0)).layout(centered),
                 |ui| {
                     if hex_checkbox(ui, &mut self.settings.auto_accept, "自动接受").changed() {
@@ -225,7 +277,7 @@ impl HexApp {
                 },
             );
             // 第二行左：自动抢人
-            ui.allocate_new_ui(
+            ui.scope_builder(
                 egui::UiBuilder::new().max_rect(cell_rect(0.0, 1.0)).layout(centered),
                 |ui| {
                     if hex_checkbox(ui, &mut self.settings.aram_snipe, "自动抢人").changed() {
@@ -234,7 +286,7 @@ impl HexApp {
                 },
             );
             // 第二行右：自动匹配
-            ui.allocate_new_ui(
+            ui.scope_builder(
                 egui::UiBuilder::new().max_rect(cell_rect(1.0, 1.0)).layout(centered),
                 |ui| {
                     if hex_checkbox(ui, &mut self.settings.auto_queue, "自动匹配").changed() {
@@ -271,15 +323,26 @@ impl HexApp {
                         ui.add_space(gap * 0.5);
                         ui.spacing_mut().item_spacing.x = gap;
                         for h in chunk {
-                            if let Some(texture) = self.get_image(ctx, &h.image_name) {
+                            let clicked = if let Some(texture) = self.get_image(ctx, &h.image_name)
+                            {
                                 let img = egui::Image::new(&texture)
                                     .fit_to_exact_size(egui::Vec2::splat(28.0));
-                                if ui
-                                    .add(egui::Button::image(img).rounding(4.0))
-                                    .clicked()
-                                {
-                                    let _ = self.tx_to_backend.send(BackendMsg::SwapChamp(h.id));
-                                }
+                                ui.add(egui::Button::image(img).corner_radius(corner_f(4.0))).clicked()
+                            } else {
+                                // 头像未就绪（后台下载/解码中）时仍占满槽位，避免整行塌陷出空洞
+                                ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new(hero_initial(&h.title))
+                                            .size(13.0)
+                                            .color(Color32::from_gray(150)),
+                                    )
+                                    .min_size(egui::vec2(item_w, 28.0 + 2.0 * pad.y))
+                                    .corner_radius(corner_f(4.0)),
+                                )
+                                .clicked()
+                            };
+                            if clicked {
+                                let _ = self.tx_to_backend.send(BackendMsg::SwapChamp(h.id));
                             }
                         }
                     });

@@ -1,13 +1,13 @@
 use anyhow::Result;
 use reqwest::Client;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use sysinfo::System;
 
 use crate::models::{Hero, LcuConnection, Settings};
-use crate::utils::{CHAMP_FILE, IMG_DIR, VERSION_FILE};
+use crate::utils::{CHAMP_FILE, DATA_DIR, IMG_DIR, VERSION_FILE};
 
 pub async fn lcu_request(
     client: &Client,
@@ -58,80 +58,169 @@ pub fn find_lcu_process(sys: &System) -> Option<(String, String)> {
     None
 }
 
-pub async fn update_data(client: &Client, shared_heroes: &Arc<Mutex<HashMap<i32, Hero>>>) {
-    let _ = fs::create_dir_all(IMG_DIR);
-    let mut version = "14.23.1".to_string();
-    if let Ok(resp) = client
+/// 解析英雄 JSON 并写入共享表，成功返回 true
+fn parse_champions(content: &str, shared_heroes: &Arc<Mutex<HashMap<i32, Hero>>>) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(content) else {
+        return false;
+    };
+    let Some(data) = v.get("data").and_then(|d| d.as_object()) else {
+        return false;
+    };
+    let mut map = shared_heroes.lock().unwrap();
+    map.clear();
+    for (_, val) in data {
+        let key = val
+            .get("key")
+            .and_then(|x| x.as_str())
+            .unwrap_or("0")
+            .parse::<i32>()
+            .unwrap_or(0);
+        let name = val
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let title = val
+            .get("title")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let id_str = val
+            .get("id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let img = val
+            .get("image")
+            .and_then(|x| x.get("full"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let alias = format!("{} {} {}", name, title, id_str).to_lowercase();
+        map.insert(
+            key,
+            Hero {
+                id: key,
+                name,
+                title,
+                alias,
+                image_name: img,
+            },
+        );
+    }
+    true
+}
+
+/// 同步读取本地英雄数据（纯磁盘，毫秒级）。启动时在首帧之前调用，
+/// 列表里立刻就有英雄名，不必等任何网络请求。
+pub fn load_local_champions(shared_heroes: &Arc<Mutex<HashMap<i32, Hero>>>) -> bool {
+    let Ok(content) = fs::read_to_string(CHAMP_FILE) else {
+        return false;
+    };
+    parse_champions(&content, shared_heroes)
+}
+
+/// 后台刷新：只有官方版本与本地不一致时才重新下载并重载。
+/// 网络不可用时直接沿用本地数据，绝不阻塞启动。返回是否更新了数据。
+pub async fn refresh_champions(
+    client: &Client,
+    shared_heroes: &Arc<Mutex<HashMap<i32, Hero>>>,
+) -> bool {
+    let Ok(resp) = client
         .get("https://ddragon.leagueoflegends.com/api/versions.json")
         .send()
         .await
-    {
-        if let Ok(arr) = resp.json::<Vec<String>>().await {
-            if let Some(v) = arr.first() {
-                version = v.clone();
-            }
-        }
-    }
+    else {
+        return false;
+    };
+    let Ok(arr) = resp.json::<Vec<String>>().await else {
+        return false;
+    };
+    let Some(version) = arr.first().cloned() else {
+        return false;
+    };
     let local_ver = fs::read_to_string(VERSION_FILE).unwrap_or_default();
-    if version != local_ver || !Path::new(CHAMP_FILE).exists() {
-        let c_url = format!(
-            "https://ddragon.leagueoflegends.com/cdn/{}/data/zh_CN/champion.json",
-            version
-        );
-        if let Ok(resp) = client.get(&c_url).send().await {
-            if let Ok(txt) = resp.text().await {
-                let _ = fs::write(CHAMP_FILE, &txt);
-                let _ = fs::write(VERSION_FILE, &version);
-            }
-        }
+    if version == local_ver.trim() && Path::new(CHAMP_FILE).exists() {
+        return false;
     }
-    if let Ok(content) = fs::read_to_string(CHAMP_FILE) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
-            if let Some(data) = v.get("data").and_then(|d| d.as_object()) {
-                let mut map = shared_heroes.lock().unwrap();
-                map.clear();
-                for (_, val) in data {
-                    let key = val
-                        .get("key")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("0")
-                        .parse::<i32>()
-                        .unwrap_or(0);
-                    let name = val
-                        .get("name")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let title = val
-                        .get("title")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let id_str = val
-                        .get("id")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let img = val
-                        .get("image")
-                        .and_then(|x| x.get("full"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let alias = format!("{} {} {}", name, title, id_str).to_lowercase();
-                    map.insert(
-                        key,
-                        Hero {
-                            id: key,
-                            name,
-                            title,
-                            alias,
-                            image_name: img,
-                        },
-                    );
-                }
+    let c_url = format!(
+        "https://ddragon.leagueoflegends.com/cdn/{}/data/zh_CN/champion.json",
+        version
+    );
+    let Ok(resp) = client.get(&c_url).send().await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(txt) = resp.text().await else {
+        return false;
+    };
+    // 先解析成功再落盘，避免残缺响应覆盖掉可用的本地数据
+    if !parse_champions(&txt, shared_heroes) {
+        return false;
+    }
+    let _ = fs::create_dir_all(DATA_DIR);
+    let _ = fs::write(CHAMP_FILE, &txt);
+    let _ = fs::write(VERSION_FILE, &version);
+    true
+}
+
+/// 后台预取缺失头像：只下载本地没有的文件，已缓存的全部跳过（几次 stat 即可判定）。
+/// 4 路并发、不重试——失败的文件仍由 UI 的按需加载兜底，不会反复打 CDN。
+pub async fn prefetch_avatars(client: &Client, shared_heroes: &Arc<Mutex<HashMap<i32, Hero>>>) {
+    let Some(version) = fs::read_to_string(VERSION_FILE)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let names: Vec<String> = {
+        let map = shared_heroes.lock().unwrap();
+        let mut set: HashSet<String> = HashSet::new();
+        for h in map.values() {
+            if !h.image_name.is_empty() {
+                set.insert(h.image_name.clone());
             }
         }
+        set.into_iter().collect()
+    };
+    let missing: Vec<String> = names
+        .into_iter()
+        .filter(|n| !Path::new(&format!("{}/{}", IMG_DIR, n)).exists())
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let _ = fs::create_dir_all(IMG_DIR);
+    let chunk = missing.len().div_ceil(4).max(1);
+    for group in missing.chunks(chunk) {
+        let client = client.clone();
+        let version = version.clone();
+        let group = group.to_vec();
+        tokio::spawn(async move {
+            for name in group {
+                let path = format!("{}/{}", IMG_DIR, name);
+                if Path::new(&path).exists() {
+                    continue;
+                }
+                let url = format!(
+                    "https://ddragon.leagueoflegends.com/cdn/{}/img/champion/{}",
+                    version, name
+                );
+                let Ok(resp) = client.get(&url).send().await else {
+                    continue;
+                };
+                if !resp.status().is_success() {
+                    continue;
+                }
+                let Ok(bytes) = resp.bytes().await else {
+                    continue;
+                };
+                let _ = fs::write(&path, &bytes);
+            }
+        });
     }
 }
 

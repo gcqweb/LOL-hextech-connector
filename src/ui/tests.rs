@@ -35,10 +35,13 @@
             let heroes = Arc::new(Mutex::new(map));
             let mut app = HexApp::new(&ctx, tx_backend, rx_gui, heroes);
             app.settings = Settings::default();
+            // 关闭动画：Area 淡入会给浮窗内所有图形乘上不透明度，
+            // 颜色断言与背景识别都会失效。
+            ctx.global_style_mut(|s| s.animation_time = 0.0);
             // 预热头像缓存，避免单元测试走网络
             let map = app.heroes.lock().unwrap();
             for h in map.values() {
-                let img = egui::ColorImage::new([1, 1], Color32::from_rgb(200, 170, 110));
+                let img = egui::ColorImage::new([1, 1], vec![Color32::from_rgb(200, 170, 110)]);
                 let tex = ctx.load_texture(&h.image_name, img, Default::default());
                 app.image_cache.insert(h.image_name.clone(), tex);
             }
@@ -74,7 +77,10 @@
             }
             let ctx = self.ctx.clone();
             let app = &mut self.app;
-            ctx.run(raw, |c| app.update_ui(c))
+            let mut out = ctx.run_ui(raw, |ui| app.update_ui(ui));
+            // 测试里没有后端消费贴图增量，不清空会在 Drop 时 panic
+            out.textures_delta.clear();
+            out
         }
 
         fn click(&mut self, pos: Pos2) -> egui::FullOutput {
@@ -126,7 +132,7 @@
 
         fn edit_rect(&self) -> Rect {
             self.ctx
-                .read_response(egui::Id::new("snipe_search_edit"))
+                .read_response(egui::Id::unique("snipe_search_edit"))
                 .expect("搜索输入框应已渲染")
                 .rect
         }
@@ -169,6 +175,31 @@
         popup_bg_rect(shapes).is_some()
     }
 
+    /// 键盘高亮行背景 (fill 0,62,92) 的绘制数量
+    fn highlight_rects(shapes: &[egui::epaint::ClippedShape]) -> usize {
+        fn walk(s: &egui::Shape, n: &mut usize) {
+            match s {
+                egui::Shape::Vec(v) => {
+                    for c in v {
+                        walk(c, n);
+                    }
+                }
+                egui::Shape::Rect(rs) => {
+                    let f = rs.fill;
+                    if f.r() == 0 && f.g() == 62 && f.b() == 92 && f.a() > 200 {
+                        *n += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut n = 0;
+        for cs in shapes {
+            walk(&cs.shape, &mut n);
+        }
+        n
+    }
+
     /// 所有贴图矩形（头像等），用于校验列对齐
     fn textured_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
         fn walk(s: &egui::Shape, out: &mut Vec<Rect>) {
@@ -179,8 +210,15 @@
                     }
                 }
                 egui::Shape::Rect(rs) => {
-                    if rs.fill_texture_id != TextureId::default() {
+                    if rs.fill_texture_id() != TextureId::default() {
                         out.push(rs.rect);
+                    }
+                }
+                egui::Shape::Mesh(m) => {
+                    if m.texture_id != TextureId::default() {
+                        if let Some(r) = mesh_bounds(m) {
+                            out.push(r);
+                        }
                     }
                 }
                 _ => {}
@@ -191,6 +229,41 @@
             walk(&cs.shape, &mut out);
         }
         out
+    }
+
+    /// 贴图网格的包围矩形（Mesh 没有自带 bounds）
+    fn mesh_bounds(m: &egui::epaint::Mesh) -> Option<Rect> {
+        let mut it = m.vertices.iter();
+        let first = it.next()?.pos;
+        let mut r = Rect::from_min_max(first, first);
+        for v in it {
+            r.extend_with(v.pos);
+        }
+        Some(r)
+    }
+
+    /// 金色对勾线段数量（对勾用线段绘制，不依赖字体字形）
+    fn gold_check_segments(shapes: &[egui::epaint::ClippedShape]) -> usize {
+        fn walk(s: &egui::Shape, n: &mut usize) {
+            match s {
+                egui::Shape::Vec(v) => {
+                    for c in v {
+                        walk(c, n);
+                    }
+                }
+                egui::Shape::LineSegment { stroke, .. } => {
+                    if stroke.color == Color32::from_rgb(220, 190, 120) {
+                        *n += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut n = 0;
+        for cs in shapes {
+            walk(&cs.shape, &mut n);
+        }
+        n
     }
 
     /// 峡谷胶囊背景矩形 (fill 16,26,38)
@@ -288,7 +361,12 @@
                     texts.push((ts.galley.job.text.clone(), color, center));
                 }
                 egui::Shape::Rect(rs) => {
-                    if rs.fill_texture_id != TextureId::default() {
+                    if rs.fill_texture_id() != TextureId::default() {
+                        *textured += 1;
+                    }
+                }
+                egui::Shape::Mesh(m) => {
+                    if m.texture_id != TextureId::default() {
                         *textured += 1;
                     }
                 }
@@ -320,22 +398,29 @@
         let out = h.settle();
         assert!(has_popup_bg(&out.shapes), "下拉应实际绘制出来");
         assert_eq!(h.result_ids(), vec![1, 2, 64, 103, 266]);
+        assert!(!h.app.snipe_key_nav, "未按方向键不应进入键盘导航");
+        assert_eq!(
+            highlight_rects(&out.shapes),
+            0,
+            "未按方向键时不应画高亮背景，避免首行被误认为已选中"
+        );
+
+        h.key(Key::ArrowDown);
+        assert_eq!(h.app.snipe_highlight, 0, "首次 ↓ 应落在首行");
+        let out = h.pass(vec![]);
+        assert_eq!(highlight_rects(&out.shapes), 1, "按方向键后才画高亮背景");
+        h.key(Key::ArrowDown);
+        assert_eq!(h.app.snipe_highlight, 1);
+        h.key(Key::ArrowUp);
         assert_eq!(h.app.snipe_highlight, 0);
 
-        h.key(Key::ArrowDown);
-        assert_eq!(h.app.snipe_highlight, 1);
-        h.key(Key::ArrowDown);
-        assert_eq!(h.app.snipe_highlight, 2);
-        h.key(Key::ArrowUp);
-        assert_eq!(h.app.snipe_highlight, 1);
-
         h.key(Key::Enter);
-        assert_eq!(h.app.settings.snipe_list, vec![2], "Enter 应选中高亮英雄");
+        assert_eq!(h.app.settings.snipe_list, vec![1], "Enter 应选中高亮英雄");
         h.key(Key::ArrowDown);
         h.key(Key::Enter);
-        assert_eq!(h.app.settings.snipe_list, vec![2, 64], "应支持多选");
+        assert_eq!(h.app.settings.snipe_list, vec![1, 2], "应支持多选");
         h.key(Key::Enter);
-        assert_eq!(h.app.settings.snipe_list, vec![2], "再次 Enter 应取消选中");
+        assert_eq!(h.app.settings.snipe_list, vec![1], "再次 Enter 应取消选中");
 
         h.key(Key::ArrowUp);
         h.key(Key::ArrowUp);
@@ -439,7 +524,7 @@
         for id in [103, 2, 64, 1] {
             assert!(
                 h.ctx
-                    .read_response(egui::Id::new(("snipe_handle", id)))
+                    .read_response(egui::Id::unique(("snipe_handle", id)))
                     .is_some(),
                 "英雄 {id} 应有拖拽手柄"
             );
@@ -482,7 +567,7 @@
         h.pass(vec![]);
         let center = |id: i32| {
             h.ctx
-                .read_response(egui::Id::new(("snipe_handle", id)))
+                .read_response(egui::Id::unique(("snipe_handle", id)))
                 .expect("手柄应已渲染")
                 .rect
                 .center()
@@ -517,7 +602,10 @@
         let (texts, textured) = analyze(&out.shapes);
         assert!(texts.iter().any(|(t, _, _)| t == "亚索"));
         assert!(texts.iter().any(|(t, _, _)| t == "疾风剑豪"), "应显示称号");
-        assert!(texts.iter().any(|(t, _, _)| t == "✓"), "已选行应有勾选标记");
+        assert!(
+            gold_check_segments(&out.shapes) >= 2,
+            "已选行应绘制金色对勾线段（不依赖字体字形）"
+        );
         assert!(textured >= 5, "下拉每行都应渲染头像贴图");
         let gold = Color32::from_rgb(220, 190, 120);
         assert!(
@@ -844,7 +932,8 @@
             };
             let ctx = h.ctx.clone();
             let app = &mut h.app;
-            let out = ctx.run(raw, |c| app.update_ui(c));
+            let mut out = ctx.run_ui(raw, |ui| app.update_ui(ui));
+            out.textures_delta.clear();
             for v in out.viewport_output.values() {
                 for cmd in &v.commands {
                     if let egui::ViewportCommand::InnerSize(s) = cmd {
@@ -909,7 +998,8 @@
             };
             let ctx = h.ctx.clone();
             let app = &mut h.app;
-            let out = ctx.run(raw, |c| app.update_ui(c));
+            let mut out = ctx.run_ui(raw, |ui| app.update_ui(ui));
+            out.textures_delta.clear();
             prev_w = win_w;
             for v in out.viewport_output.values() {
                 for cmd in &v.commands {
@@ -1342,7 +1432,7 @@
         h.settle();
         let p = h
             .ctx
-            .read_response(egui::Id::new(("micro_icon", 0u8)))
+            .read_response(egui::Id::unique(("micro_icon", 0u8)))
             .expect("微缩标题栏应有恢复窗口图标")
             .rect
             .center();
@@ -1377,7 +1467,7 @@
         assert!(find_text(&out, crate::utils::APP_TITLE).is_none(), "微缩不应显示应用名");
         for kind in [0u8, 1u8, 2u8] {
             assert!(
-                h.ctx.read_response(egui::Id::new(("micro_icon", kind))).is_some(),
+                h.ctx.read_response(egui::Id::unique(("micro_icon", kind))).is_some(),
                 "应有矢量窗口图标 {kind}"
             );
         }
@@ -1652,16 +1742,244 @@
         );
     }
 
+    /// 头像不可用（未解锁 / 下载失败）时仍必须占住槽位，不能留出空白
+    #[test]
+    fn bench_placeholder_keeps_slot_when_avatar_unavailable() {
+        for micro in [true, false] {
+            let mut h = Harness::new();
+            h.app.settings.micro_mode = micro;
+            if micro {
+                h.app.is_aram = true;
+            }
+            h.app.bench_ids = vec![1, 2];
+            // 让 2 号英雄头像不可用：路径存在但读不出内容，且不在缓存中（不触发网络）
+            h.app
+                .heroes
+                .lock()
+                .unwrap()
+                .get_mut(&2)
+                .unwrap()
+                .image_name = "..".into();
+            h.app.image_cache.remove("Yasuo.png");
+            let out = h.settle();
+            assert_eq!(
+                textured_rects(&out.shapes).len(),
+                1,
+                "仅 1 号英雄有头像贴图 (micro={micro})"
+            );
+            let inner_min = 12.0;
+            let slot = if micro {
+                208.0 / 5.0
+            } else {
+                h.app.content_w / 5.0
+            };
+            let expect = inner_min + slot * 1.5;
+            let (texts, _) = analyze(&out.shapes);
+            let occupied = texts
+                .iter()
+                .filter(|(t, _, _)| t == "亚")
+                .any(|(_, _, p)| (p.x - expect).abs() < 1.0);
+            assert!(
+                occupied,
+                "头像缺失也应渲染占位按钮并占住第 1 槽 (micro={micro}): 期望 x={expect}"
+            );
+        }
+    }
+
+    /// 筛选结果数量变化时，浮窗高度与输入框位置必须保持不变
+    #[test]
+    fn sr_picker_input_stays_put_while_filtering() {
+        let mut h = Harness::new();
+        h.app.settings.sr_enable = true;
+        let out = h.pass(vec![]);
+        let cap = find_text(&out, "未设置").expect("预选胶囊应渲染占位文字");
+        h.click(cap);
+        let edit_id = egui::Id::unique("sr_picker_edit");
+
+        let full = h.settle();
+        let full_bg = popup_bg_rect(&full.shapes).expect("应绘制选择浮窗");
+        let full_edit = h.ctx.read_response(edit_id).expect("输入框应渲染").rect;
+        assert_eq!(h.app.picker_results.len(), 5, "初始应列出全部英雄");
+
+        h.type_text("亚");
+        let few = h.settle();
+        assert_eq!(h.app.picker_results.len(), 2, "应筛出 2 个结果");
+        let few_bg = popup_bg_rect(&few.shapes).unwrap();
+        let few_edit = h.ctx.read_response(edit_id).unwrap().rect;
+
+        h.type_text("不存在的英雄zzz");
+        let none = h.settle();
+        assert!(h.app.picker_results.is_empty(), "应无匹配结果");
+        let none_bg = popup_bg_rect(&none.shapes).unwrap();
+        let none_edit = h.ctx.read_response(edit_id).unwrap().rect;
+
+        for (name, bg, edit) in [("结果减少", few_bg, few_edit), ("无匹配", none_bg, none_edit)] {
+            assert!(
+                (bg.height() - full_bg.height()).abs() < 1.0,
+                "{name}时浮窗高度不应变化: {} vs {}",
+                bg.height(),
+                full_bg.height()
+            );
+            assert!(
+                (bg.min - full_bg.min).length() < 1.0,
+                "{name}时浮窗位置不应移动: {:?} vs {:?}",
+                bg.min,
+                full_bg.min
+            );
+            assert!(
+                (edit.min - full_edit.min).length() < 1.0,
+                "{name}时输入框位置不应移动: {:?} vs {:?}",
+                edit.min,
+                full_edit.min
+            );
+        }
+    }
+
     /// 真实下载头像验证（需要网络），手动运行：cargo test -- --ignored
     #[test]
     #[ignore]
     fn real_avatar_download_and_cache() {
         let mut h = Harness::new();
         h.app.image_cache.clear();
-        let tex = h.app.get_image(&h.ctx, "Ahri.png");
-        assert!(tex.is_some(), "应能下载并解码头像");
+        // 懒加载：首帧只入队，后台线程完成后才进缓存
+        assert!(h.app.get_image(&h.ctx, "Ahri.png").is_none());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            h.app.drain_image_events(&h.ctx);
+            if h.app.image_cache.contains_key("Ahri.png") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            h.app.get_image(&h.ctx, "Ahri.png").is_some(),
+            "应能下载并解码头像"
+        );
         assert!(
             Path::new(&format!("{}/Ahri.png", IMG_DIR)).exists(),
             "头像应缓存到 data/img"
+        );
+    }
+
+    /// 直接以文本渲染的 UI 符号必须在字体里有字形，否则会显示成方框（口）。
+    /// 对勾与重连箭头已改为矢量绘制，不在此列。
+    #[test]
+    fn ui_symbols_have_font_glyphs() {
+        let h = Harness::new();
+        for c in ["×", "▲", "▼", "↑", "↓", "•", "·"] {
+            assert!(
+                h.ctx
+                    .fonts_mut(|f| f.has_glyphs(&egui::FontId::proportional(12.0), c)),
+                "字体缺 {c} 字形，会渲染成方框"
+            );
+        }
+    }
+
+    /// 悬停主控胶囊不得改变内容尺寸：窗口高度由内容推导，
+    /// 高度随悬停变化会形成 InnerSize ↔ 悬停丢失的无限重绘（内容上下抖动）。
+    #[test]
+    fn hovering_pause_pill_keeps_window_size_stable() {
+        for micro in [false, true] {
+            let mut h = Harness::new();
+            h.app.settings.micro_mode = micro;
+            let base = h.settle();
+            let pill = find_text(&base, "接管中").expect("主控胶囊应渲染");
+            let (w0, h0) = (h.app.last_window_w, h.app.last_window_h);
+
+            for _ in 0..8 {
+                h.pass(vec![Event::PointerMoved(pill)]);
+            }
+
+            assert!(
+                (h.app.last_window_h - h0).abs() < 0.5,
+                "悬停胶囊不应改变窗口高度 (micro={micro}): {h0} -> {}",
+                h.app.last_window_h
+            );
+            assert!(
+                (h.app.last_window_w - w0).abs() < 0.5,
+                "悬停胶囊不应改变窗口宽度 (micro={micro}): {w0} -> {}",
+                h.app.last_window_w
+            );
+        }
+    }
+
+    /// 图钉的针尖是一条 1.4 线宽的竖线（标题栏其余图标只有横线/斜线），据此定位它。
+    fn find_pin(out: &egui::FullOutput) -> Option<Pos2> {
+        fn walk(s: &egui::Shape, acc: &mut Vec<[Pos2; 2]>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, acc)),
+                egui::Shape::LineSegment { points, stroke }
+                    if (stroke.width - 1.4).abs() < 0.01 =>
+                {
+                    acc.push(*points);
+                }
+                _ => {}
+            }
+        }
+        let mut segs = vec![];
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut segs);
+        }
+        segs.into_iter()
+            .find(|[a, b]| (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() > 2.0)
+            .map(|[a, b]| Pos2::new(a.x, (a.y + b.y) * 0.5))
+    }
+
+    #[test]
+    fn pin_toggle_works_in_normal_and_micro_title_bars() {
+        for micro in [false, true] {
+            let mut h = Harness::new();
+            h.app.settings.micro_mode = micro;
+            let out = h.settle();
+            let pin =
+                find_pin(&out).unwrap_or_else(|| panic!("标题栏应有置顶图钉 (micro={micro})"));
+            assert!(!h.app.settings.always_on_top, "默认不置顶");
+            h.click(pin);
+            assert!(
+                h.app.settings.always_on_top,
+                "点击图钉应开启置顶 (micro={micro})"
+            );
+            h.click(pin);
+            assert!(
+                !h.app.settings.always_on_top,
+                "再次点击应关闭置顶 (micro={micro})"
+            );
+        }
+    }
+
+    #[test]
+    fn pin_yields_topmost_while_in_game() {
+        fn levels(out: &egui::FullOutput) -> Vec<egui::WindowLevel> {
+            out.viewport_output
+                .values()
+                .flat_map(|v| v.commands.clone())
+                .filter_map(|c| match c {
+                    egui::ViewportCommand::WindowLevel(l) => Some(l),
+                    _ => None,
+                })
+                .collect()
+        }
+        let mut h = Harness::new();
+        h.app.settings.always_on_top = true;
+        assert_eq!(
+            levels(&h.pass(vec![])),
+            vec![egui::WindowLevel::AlwaysOnTop],
+            "非对局阶段应置顶"
+        );
+        assert!(
+            levels(&h.pass(vec![])).is_empty(),
+            "层级未变化时不应每帧重复下发命令"
+        );
+        h.app.current_phase = "InProgress".into();
+        assert_eq!(
+            levels(&h.pass(vec![])),
+            vec![egui::WindowLevel::Normal],
+            "对局中应让位，避免压在全屏游戏上"
+        );
+        h.app.current_phase = "Lobby".into();
+        assert_eq!(
+            levels(&h.pass(vec![])),
+            vec![egui::WindowLevel::AlwaysOnTop],
+            "离开对局应恢复置顶"
         );
     }

@@ -25,6 +25,9 @@ async fn main() -> Result<()> {
     let (tx_gui, rx_gui) = crossbeam_channel::unbounded();
     let (tx_backend, rx_backend) = crossbeam_channel::unbounded();
     let shared_heroes = Arc::new(Mutex::new(HashMap::new()));
+    // 英雄数据先从本地 JSON 同步载入（毫秒级），首帧即可用；
+    // 版本检查与缺失头像下载都交给后台线程，不拖慢启动。
+    lcu::load_local_champions(&shared_heroes);
     let heroes_clone = shared_heroes.clone();
 
     tokio::spawn(async move {

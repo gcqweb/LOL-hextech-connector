@@ -5,10 +5,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::models::{BackendMsg, GuiMsg, Hero, Settings, TIER_MAP};
-use crate::utils::{load_settings, IMG_DIR};
+use crate::utils::{load_settings, IMG_DIR, VERSION_FILE};
 mod aram;
 mod micro;
 mod normal;
@@ -40,11 +40,16 @@ pub struct HexApp {
     snipe_open: bool,
     /// 下拉列表中键盘高亮的行
     snipe_highlight: usize,
+    /// 是否已用 ↑↓ 键做过键盘导航；未导航时不画高亮背景，
+    /// 否则首行会被误认为当前选中项
+    snipe_key_nav: bool,
     /// 单例英雄选择浮窗目标：(位置 key, 是否禁用列)
     sr_picker: Option<(String, bool)>,
     picker_query: String,
     picker_results: Vec<Hero>,
     picker_highlight: usize,
+    /// 同 snipe_key_nav：浮窗未做键盘导航时不画高亮背景
+    picker_key_nav: bool,
     picker_anchor: egui::Rect,
     /// 上次发送的自适应窗口高度，避免重复下发命令
     last_window_h: f32,
@@ -69,11 +74,35 @@ pub struct HexApp {
     /// 无新指针事件的帧重复换算会把自身位移再计一次（原地横跳），据此跳过。
     drag_last_lp: Option<egui::Pos2>,
     image_cache: HashMap<String, egui::TextureHandle>,
+    /// 头像懒加载：UI 线程只查缓存，缺失时把任务丢给后台线程
+    image_job_tx: crossbeam_channel::Sender<String>,
+    image_job_rx: Option<crossbeam_channel::Receiver<String>>,
+    image_evt_tx: Option<crossbeam_channel::Sender<ImageEvent>>,
+    image_evt_rx: crossbeam_channel::Receiver<ImageEvent>,
+    /// 已入队（下载/解码中）的头像名
+    image_requested: HashSet<String>,
+    /// 加载失败的头像名及失败时刻，60 秒后才允许重试
+    image_failed: HashMap<String, Instant>,
     /// 是否在准备检查中
     in_ready_check: bool,
     /// 当前游戏阶段
     current_phase: String,
+    /// 已下发过的窗口层级；避免每帧重复发送同一条命令
+    applied_window_level: Option<egui::WindowLevel>,
+    /// 系统边框/圆角只需在首帧关一次
+    borderless_applied: bool,
 }
+
+/// 后台头像线程回传的事件
+enum ImageEvent {
+    Loaded(String, egui::ColorImage),
+    Failed(String),
+}
+
+/// 后台头像线程数：4 个足够在几秒内铺满列表，又不至于占满带宽
+const IMAGE_WORKERS: usize = 4;
+/// 头像加载失败后的重试间隔
+const IMAGE_RETRY: Duration = Duration::from_secs(60);
 impl HexApp {
     pub fn new(
         ctx: &egui::Context,
@@ -87,12 +116,12 @@ impl HexApp {
         if let Ok(data) = fs::read("C:\\Windows\\Fonts\\msyh.ttc") {
             fonts
                 .font_data
-                .insert(font_name.clone(), FontData::from_owned(data));
+                .insert(font_name.clone(), Arc::new(FontData::from_owned(data)));
             loaded = true;
         } else if let Ok(data) = fs::read("C:\\Windows\\Fonts\\simhei.ttf") {
             fonts
                 .font_data
-                .insert(font_name.clone(), FontData::from_owned(data));
+                .insert(font_name.clone(), Arc::new(FontData::from_owned(data)));
             loaded = true;
         }
         if loaded {
@@ -111,6 +140,8 @@ impl HexApp {
         ctx.set_theme(egui::Theme::Dark);
         configure_visuals(ctx);
         let settings = load_settings();
+        let (image_job_tx, image_job_rx) = crossbeam_channel::unbounded();
+        let (image_evt_tx, image_evt_rx) = crossbeam_channel::unbounded();
         Self {
             log_lines: vec!["初始化...".into()],
             connected: false,
@@ -125,10 +156,12 @@ impl HexApp {
             search_result: vec![],
             snipe_open: false,
             snipe_highlight: 0,
+            snipe_key_nav: false,
             sr_picker: None,
             picker_query: String::new(),
             picker_results: vec![],
             picker_highlight: 0,
+            picker_key_nav: false,
             picker_anchor: egui::Rect::NOTHING,
             last_window_h: 0.0,
             last_window_w: 0.0,
@@ -141,8 +174,16 @@ impl HexApp {
             drag_base: None,
             drag_last_lp: None,
             image_cache: HashMap::new(),
+            image_job_tx,
+            image_job_rx: Some(image_job_rx),
+            image_evt_tx: Some(image_evt_tx),
+            image_evt_rx,
+            image_requested: HashSet::new(),
+            image_failed: HashMap::new(),
             in_ready_check: false,
             current_phase: String::new(),
+            applied_window_level: None,
+            borderless_applied: false,
         }
     }
 
@@ -150,6 +191,12 @@ impl HexApp {
         let _ = self
             .tx_to_backend
             .send(BackendMsg::SaveSettings(self.settings.clone()));
+    }
+
+    /// 英雄数据是否尚未载入（本地 JSON 缺失且后台下载未完成）。
+    /// 仅在这种情况下列表显示"加载中"，正常启动时首帧就有数据，不会出现。
+    pub(super) fn heroes_loading(&self) -> bool {
+        self.heroes.lock().map(|m| m.is_empty()).unwrap_or(false)
     }
 
     /// 根据当前阶段更新状态文本
@@ -165,54 +212,65 @@ impl HexApp {
         };
     }
 
+    /// 取头像贴图：只查缓存。未命中时把任务交给后台线程并返回 None，
+    /// 由调用方绘制占位，避免下载/解码阻塞 UI 线程（滚动与输入会卡顿）。
     fn get_image(&mut self, ctx: &egui::Context, image_name: &str) -> Option<egui::TextureHandle> {
         if let Some(handle) = self.image_cache.get(image_name) {
             return Some(handle.clone());
         }
-        // Load image
-        let path = format!("{}/{}", IMG_DIR, image_name);
-        if Path::new(&path).exists() {
-            if let Ok(data) = fs::read(&path) {
-                let reader = image::load_from_memory(&data).ok()?;
-                let size = [reader.width() as _, reader.height() as _];
-                let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                    size,
-                    reader.to_rgba8().as_flat_samples().as_slice(),
-                );
-                let handle = ctx.load_texture(image_name, color_image, Default::default());
-                self.image_cache
-                    .insert(image_name.to_string(), handle.clone());
-                return Some(handle);
-            }
-        } else {
-            let url = format!(
-                "https://ddragon.leagueoflegends.com/cdn/14.23.1/img/champion/{}",
-                image_name
-            );
-            // 简单卡UI也不管了，反正很少
-            if let Ok(resp) = reqwest::blocking::get(url) {
-                if let Ok(bytes) = resp.bytes() {
-                    let _ = fs::create_dir_all(IMG_DIR);
-                    let _ = fs::write(&path, &bytes);
-                    if let Ok(reader) = image::load_from_memory(&bytes) {
-                        let size = [reader.width() as _, reader.height() as _];
-                        let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                            size,
-                            reader.to_rgba8().as_flat_samples().as_slice(),
-                        );
-                        let handle = ctx.load_texture(image_name, color_image, Default::default());
-                        self.image_cache
-                            .insert(image_name.to_string(), handle.clone());
-                        return Some(handle);
-                    }
-                }
-            }
-        }
+        self.request_image(ctx, image_name);
         None
     }
 
-    fn update_ui(&mut self, ctx: &egui::Context) {
-        self.sync_window_position(ctx);
+    fn request_image(&mut self, ctx: &egui::Context, image_name: &str) {
+        if self.image_requested.contains(image_name) {
+            return;
+        }
+        if let Some(t) = self.image_failed.get(image_name) {
+            if t.elapsed() < IMAGE_RETRY {
+                return;
+            }
+            self.image_failed.remove(image_name);
+        }
+        self.spawn_image_workers(ctx);
+        self.image_requested.insert(image_name.to_string());
+        let _ = self.image_job_tx.send(image_name.to_string());
+    }
+
+    /// 首次请求时才拉起后台线程；测试与离线场景不产生任何线程
+    fn spawn_image_workers(&mut self, ctx: &egui::Context) {
+        let (Some(job_rx), Some(evt_tx)) = (self.image_job_rx.take(), self.image_evt_tx.take())
+        else {
+            return;
+        };
+        for _ in 0..IMAGE_WORKERS {
+            let job_rx = job_rx.clone();
+            let evt_tx = evt_tx.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || image_worker(ctx, job_rx, evt_tx));
+        }
+    }
+
+    /// 把后台线程解码好的头像转成贴图
+    fn drain_image_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.image_evt_rx.try_recv() {
+            match ev {
+                ImageEvent::Loaded(name, image) => {
+                    let handle = ctx.load_texture(&name, image, Default::default());
+                    self.image_cache.insert(name, handle);
+                }
+                ImageEvent::Failed(name) => {
+                    self.image_requested.remove(&name);
+                    self.image_failed.insert(name, Instant::now());
+                }
+            }
+        }
+    }
+
+    fn update_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.sync_window_position(&ctx);
+        self.drain_image_events(&ctx);
         while let Ok(msg) = self.rx_from_backend.try_recv() {
             match msg {
                 GuiMsg::Log(s) => {
@@ -233,9 +291,6 @@ impl HexApp {
                 }
                 GuiMsg::BenchUpdate(ids) => self.bench_ids = ids,
                 GuiMsg::AramMode(b) => self.is_aram = b,
-                GuiMsg::LoadedData(s) => {
-                    self.status_text = s;
-                }
                 GuiMsg::ReadyCheckState(in_check) => {
                     self.in_ready_check = in_check;
                     if in_check {
@@ -258,15 +313,36 @@ impl HexApp {
 
         // Custom Window Frame: Deep Blue Fill, Gold Border, 8px Rounding
         let outer_margin = 6.0;
-        let panel_frame = egui::Frame::window(&ctx.style())
+
+        if !self.borderless_applied {
+            self.borderless_applied = true;
+            crate::utils::apply_borderless_frame(crate::utils::APP_TITLE);
+        }
+
+        // 置顶：进入对局自动让位，避免压在全屏游戏上；离开对局后恢复用户设置
+        let in_game = matches!(self.current_phase.as_str(), "InProgress" | "GameStart");
+        let level = if self.settings.always_on_top && !in_game {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        };
+        if self.applied_window_level != Some(level) {
+            self.applied_window_level = Some(level);
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+        }
+
+        // 0.38 的 Frame 把描边宽度也算进内容内缩（0.29 不算），这里预先扣掉，
+        // 否则内容起点比旧版多缩 1px，窗口宽高与卡片对齐全部跟着偏。
+        let panel_stroke = ctx.global_style().visuals.window_stroke;
+        let panel_frame = egui::Frame::window(&ctx.global_style())
             .fill(Color32::from_rgb(1, 10, 19)) // Deep Blue
-            .inner_margin(outer_margin)
-            .rounding(egui::Rounding::same(0.0));
-        // .stroke(egui::Stroke::new(1.5, Color32::from_rgb(120, 90, 40))); // Hextech Gold Border
+            .stroke(panel_stroke)
+            .inner_margin(outer_margin - panel_stroke.width)
+            .corner_radius(egui::CornerRadius::same(0));
 
         egui::CentralPanel::default()
             .frame(panel_frame)
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 let app_rect = ui.max_rect();
                 let title_bar_height = 32.0;
                 let title_bar_rect = egui::Rect::from_min_size(
@@ -282,11 +358,11 @@ impl HexApp {
                 // Title Bar Background & Drag
                 let painter = ui.painter();
                 let title_bg = Color32::from_rgb(4, 10, 20);
-                painter.rect_filled(title_bar_rect, egui::Rounding::same(4.0), title_bg);
+                painter.rect_filled(title_bar_rect, corner(4), title_bg);
 
                 let title_bar_response = ui.interact(
                     title_bar_rect,
-                    egui::Id::new("title_bar"),
+                    egui::Id::unique("title_bar"),
                     egui::Sense::click_and_drag(),
                 );
                 // 手动拖拽：不进入 Windows 原生模态循环（屏蔽边缘分屏）。
@@ -341,22 +417,22 @@ impl HexApp {
                     self.trigger_save();
                 }
                 // Title Bar Content
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(title_bar_rect), |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(title_bar_rect), |ui| {
                     if self.settings.micro_mode {
-                        self.render_micro_title(ui, ctx, title_bar_rect);
+                        self.render_micro_title(ui, &ctx, title_bar_rect);
                         return;
                     }
-                    self.render_normal_title(ui, ctx, title_bar_rect);
+                    self.render_normal_title(ui, &ctx, title_bar_rect);
                 });
 
                 // Main Content
-                let content_size = ui.allocate_new_ui(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                let content_size = ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
                     ui.add_space(4.0);
                     if self.settings.micro_mode {
-                        return self.render_micro_content(ui, ctx);
+                        return self.render_micro_content(ui, &ctx);
                     }
 
-                    self.render_normal_content(ui, ctx)
+                    self.render_normal_content(ui, &ctx)
                 })
                 .inner;
 
@@ -413,15 +489,99 @@ impl HexApp {
                 }
             });
 
-        self.show_sr_picker(ctx);
+        self.show_sr_picker(&ctx);
 
-        ctx.request_repaint_after(Duration::from_secs(2));
+        // 游戏中没有需要实时刷新的内容，把重绘间隔拉到 10s 以降低 GPU/CPU 占用
+        ctx.request_repaint_after(if in_game {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(2)
+        });
     }
+}
+
+/// 后台头像线程：下载（缺文件时）+ 解码，全部离开 UI 线程
+fn image_worker(
+    ctx: egui::Context,
+    job_rx: crossbeam_channel::Receiver<String>,
+    evt_tx: crossbeam_channel::Sender<ImageEvent>,
+) {
+    // 阻塞客户端必须在普通线程里构建，在异步运行时上下文里会 panic
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok();
+    while let Ok(name) = job_rx.recv() {
+        let event = load_avatar(&name, client.as_ref());
+        let loaded = matches!(event, ImageEvent::Loaded(..));
+        if evt_tx.send(event).is_err() {
+            break;
+        }
+        if loaded {
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn load_avatar(name: &str, client: Option<&reqwest::blocking::Client>) -> ImageEvent {
+    let path = format!("{}/{}", IMG_DIR, name);
+    if !Path::new(&path).exists() {
+        let Some(client) = client else {
+            return ImageEvent::Failed(name.to_string());
+        };
+        // 头像 CDN 版本必须与英雄数据版本一致：写死旧版本会让新英雄 404
+        let Some(version) = ddragon_version(client) else {
+            return ImageEvent::Failed(name.to_string());
+        };
+        let url = format!(
+            "https://ddragon.leagueoflegends.com/cdn/{}/img/champion/{}",
+            version, name
+        );
+        let Ok(resp) = client.get(url).send() else {
+            return ImageEvent::Failed(name.to_string());
+        };
+        if !resp.status().is_success() {
+            return ImageEvent::Failed(name.to_string());
+        }
+        let Ok(bytes) = resp.bytes() else {
+            return ImageEvent::Failed(name.to_string());
+        };
+        let _ = fs::create_dir_all(IMG_DIR);
+        if fs::write(&path, &bytes).is_err() {
+            return ImageEvent::Failed(name.to_string());
+        }
+    }
+    let Ok(data) = fs::read(&path) else {
+        return ImageEvent::Failed(name.to_string());
+    };
+    let Ok(reader) = image::load_from_memory(&data) else {
+        return ImageEvent::Failed(name.to_string());
+    };
+    let size = [reader.width() as usize, reader.height() as usize];
+    let rgba = reader.to_rgba8();
+    let color_image =
+        egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_flat_samples().as_slice());
+    ImageEvent::Loaded(name.to_string(), color_image)
+}
+
+fn ddragon_version(client: &reqwest::blocking::Client) -> Option<String> {
+    fs::read_to_string(VERSION_FILE)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            client
+                .get("https://ddragon.leagueoflegends.com/api/versions.json")
+                .send()
+                .ok()
+                .and_then(|r| r.json::<Vec<String>>().ok())
+                .and_then(|v| v.first().cloned())
+        })
 }
 
 
 impl App for HexApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.update_ui(ctx);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.update_ui(ui);
     }
 }

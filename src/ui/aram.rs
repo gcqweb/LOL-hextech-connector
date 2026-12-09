@@ -29,8 +29,8 @@ impl HexApp {
 
     /// 大乱斗抢人：可搜索、多选、键盘操作的英雄选择器 + 已选列表
     pub(super) fn show_aram_snipe(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let edit_id = egui::Id::new("snipe_search_edit");
-        let popup_id = egui::Id::new("snipe_search_popup");
+        let edit_id = egui::Id::unique("snipe_search_edit");
+        let popup_id = egui::Id::unique("snipe_search_popup");
 
         if self.snipe_open {
             self.refresh_snipe_results();
@@ -43,11 +43,22 @@ impl HexApp {
             let count = self.search_result.len();
             ui.input_mut(|i| {
                 if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) && count > 0 {
-                    self.snipe_highlight = (self.snipe_highlight + 1).min(count - 1);
+                    // 首次按 ↓ 从首行开始，之后逐行下移
+                    self.snipe_highlight = if self.snipe_key_nav {
+                        (self.snipe_highlight + 1).min(count - 1)
+                    } else {
+                        0
+                    };
+                    self.snipe_key_nav = true;
                     key_nav = true;
                 }
                 if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) && count > 0 {
-                    self.snipe_highlight = self.snipe_highlight.saturating_sub(1);
+                    self.snipe_highlight = if self.snipe_key_nav {
+                        self.snipe_highlight.saturating_sub(1)
+                    } else {
+                        count - 1
+                    };
+                    self.snipe_key_nav = true;
                     key_nav = true;
                 }
                 if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
@@ -66,23 +77,27 @@ impl HexApp {
         let anchor = ui
             .horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.search_input)
-                        .id(edit_id)
-                        .hint_text("搜索英雄 (名称 / 称号 / 英文)")
-                        .clip_text(true)
-                        // TextEdit 外框会在 desired_width 之外再加左右各 4px 内边距，
-                        // 这里预先扣除，使整行（输入框+间隔+箭头）恰好等于可用宽度，
-                        // 避免卡片内在宽度随 content_w 逐帧增长形成反馈螺旋。
-                        .desired_width(row_width - btn_w - 4.0 - 8.0),
-                );
+                let resp = with_input_border(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search_input)
+                            .id(edit_id)
+                            .hint_text("搜索英雄 (名称 / 称号 / 英文)")
+                            .clip_text(true)
+                            // desired_width 在 0.38 已是含外框内边距的外宽，
+                            // 使整行（输入框+间隔+箭头）恰好等于可用宽度，
+                            // 避免卡片内在宽度随 content_w 逐帧增长形成反馈螺旋。
+                            .desired_width(row_width - btn_w - 4.0),
+                    )
+                });
                 if resp.gained_focus() && !self.snipe_open {
                     self.snipe_open = true;
                     self.snipe_highlight = 0;
+                    self.snipe_key_nav = false;
                 }
                 if resp.changed() {
                     self.snipe_open = true;
                     self.snipe_highlight = 0;
+                    self.snipe_key_nav = false;
                     self.refresh_snipe_results();
                 }
                 // 清空 × 内嵌于输入框最右侧，仅在有文字时出现
@@ -93,7 +108,7 @@ impl HexApp {
                         egui::vec2(16.0, 16.0),
                     );
                     let cresp =
-                        ui.interact(cr, egui::Id::new("snipe_clear"), egui::Sense::click());
+                        ui.interact(cr, egui::Id::unique("snipe_clear"), egui::Sense::click());
                     let cc = if cresp.hovered() {
                         Color32::WHITE
                     } else {
@@ -112,6 +127,7 @@ impl HexApp {
                     if cresp.clicked() {
                         self.search_input.clear();
                         self.snipe_highlight = 0;
+                        self.snipe_key_nav = false;
                         self.snipe_open = true;
                         self.refresh_snipe_results();
                         ui.memory_mut(|m| m.request_focus(edit_id));
@@ -126,6 +142,7 @@ impl HexApp {
                 if arrow.clicked() {
                     self.snipe_open = !self.snipe_open;
                     self.snipe_highlight = 0;
+                    self.snipe_key_nav = false;
                     if self.snipe_open {
                         self.refresh_snipe_results();
                         ui.memory_mut(|m| m.request_focus(edit_id));
@@ -137,7 +154,7 @@ impl HexApp {
 
         if self.snipe_open {
             let mut pos = egui::pos2(anchor.rect.left(), anchor.rect.bottom() + 2.0);
-            if let Some(t) = ctx.memory(|m| m.layer_transforms.get(&ui.layer_id()).copied()) {
+            if let Some(t) = ctx.layer_transform_to_global(ui.layer_id()) {
                 pos = t * pos;
             }
             let selected: HashSet<i32> = self.settings.snipe_list.iter().copied().collect();
@@ -146,11 +163,11 @@ impl HexApp {
                 .order(egui::Order::Foreground)
                 .fixed_pos(pos)
                 .show(ctx, |ui| {
-                    egui::Frame::none()
+                    egui::Frame::new()
                         .fill(Color32::from_rgb(6, 16, 28))
                         .stroke(egui::Stroke::new(1.0, Color32::from_rgb(120, 90, 40)))
-                        .rounding(6.0)
-                        .inner_margin(4.0)
+                        .corner_radius(corner(6))
+                        .inner_margin(3.0)
                         .show(ui, |ui| {
                             ui.style_mut().interaction.selectable_labels = false;
                             let w = row_width - 8.0;
@@ -159,7 +176,14 @@ impl HexApp {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             if self.search_result.is_empty() {
                                 ui.add_space(6.0);
-                                ui.colored_label(Color32::from_gray(140), "无匹配英雄");
+                                ui.colored_label(
+                                    Color32::from_gray(140),
+                                    if self.heroes_loading() {
+                                        "正在加载英雄数据..."
+                                    } else {
+                                        "无匹配英雄"
+                                    },
+                                );
                                 ui.add_space(6.0);
                             } else {
                                 egui::ScrollArea::vertical()
@@ -168,7 +192,7 @@ impl HexApp {
                                         for i in range {
                                             let h = self.search_result[i].clone();
                                             let is_sel = selected.contains(&h.id);
-                                            let is_hl = i == self.snipe_highlight;
+                                            let is_hl = self.snipe_key_nav && i == self.snipe_highlight;
                                             let (rect, resp) = ui.allocate_exact_size(
                                                 egui::vec2(ui.available_width(), row_h),
                                                 egui::Sense::click(),
@@ -180,11 +204,11 @@ impl HexApp {
                                             } else {
                                                 Color32::TRANSPARENT
                                             };
-                                            ui.painter().rect_filled(rect, 4.0, bg);
+                                            ui.painter().rect_filled(rect, corner_f(4.0), bg);
                                             if resp.hovered() {
                                                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                             }
-                                            ui.allocate_new_ui(
+                                            ui.scope_builder(
                                                 egui::UiBuilder::new()
                                                     .max_rect(rect.shrink2(egui::vec2(4.0, 2.0))),
                                                 |ui| {
@@ -197,12 +221,11 @@ impl HexApp {
                                                                 ui.add(
                                                                     egui::Image::new(&tex)
                                                                         .fit_to_exact_size(egui::vec2(24.0, 24.0))
-                                                                        .rounding(4.0),
+                                                                        .corner_radius(corner_f(4.0)),
                                                                 );
                                                             } else {
-                                                                ui.allocate_exact_size(
-                                                                    egui::vec2(24.0, 24.0),
-                                                                    egui::Sense::hover(),
+                                                                avatar_placeholder(
+                                                                    ui, 24.0, 4.0, &h.title,
                                                                 );
                                                             }
                                                             ui.add_space(6.0);
@@ -228,10 +251,16 @@ impl HexApp {
                                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                                 |ui| {
                                                                     if is_sel {
-                                                                        ui.label(
-                                                                            egui::RichText::new("✓")
-                                                                                .color(Color32::from_rgb(220, 190, 120))
-                                                                                .strong(),
+                                                                        let (cr, _) = ui
+                                                                            .allocate_exact_size(
+                                                                                egui::vec2(14.0, 14.0),
+                                                                                egui::Sense::hover(),
+                                                                            );
+                                                                        paint_check(
+                                                                            ui,
+                                                                            cr.center(),
+                                                                            12.0,
+                                                                            Color32::from_rgb(220, 190, 120),
                                                                         );
                                                                     }
                                                                 },
@@ -240,6 +269,9 @@ impl HexApp {
                                                     );
                                                 },
                                             );
+                                            // scope_builder 会把父 Ui 游标回退到行内容底部，
+                                            // 这里推进回行矩形底边，保证行距严格等于 row_h。
+                                            let _ = ui.advance_cursor_after_rect(rect);
                                             if resp.clicked() {
                                                 self.toggle_snipe(h.id);
                                                 ui.memory_mut(|m| m.request_focus(edit_id));
@@ -293,7 +325,7 @@ impl HexApp {
                 w.active.bg_stroke = egui::Stroke::NONE;
             }
             let mut cell_rects: Vec<egui::Rect> = Vec::new();
-            let (_outer, dropped) = ui.dnd_drop_zone::<i32, ()>(egui::Frame::none(), |ui| {
+            let (_outer, dropped) = ui.dnd_drop_zone::<i32, ()>(egui::Frame::new(), |ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 let rows = (ids.len() + 1) / 2;
                 for row in 0..rows {
@@ -322,7 +354,7 @@ impl HexApp {
                             if hovered {
                                 ui.painter().rect_filled(
                                     rect,
-                                    3.0,
+                                    corner_f(3.0),
                                     Color32::from_rgb(30, 45, 61),
                                 );
                             }
@@ -335,7 +367,7 @@ impl HexApp {
                                 egui::pos2(inner.min.x, cy - 8.0),
                                 egui::vec2(10.0, 16.0),
                             );
-                            let handle_id = egui::Id::new(("snipe_handle", id));
+                            let handle_id = egui::Id::unique(("snipe_handle", id));
                             let handle_resp =
                                 ui.interact(handle_rect, handle_id, egui::Sense::drag());
                             if handle_resp.drag_started() {
@@ -361,18 +393,17 @@ impl HexApp {
                             );
                             if let Some(h) = &hero {
                                 if let Some(tex) = self.get_image(ctx, &h.image_name) {
-                                    let mut rs = egui::epaint::RectShape::new(
+                                    ui.painter().image(
+                                        tex.id(),
                                         av_rect,
-                                        3.0,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
                                         Color32::WHITE,
-                                        egui::Stroke::NONE,
                                     );
-                                    rs.fill_texture_id = tex.id();
-                                    rs.uv = egui::Rect::from_min_max(
-                                        egui::pos2(0.0, 0.0),
-                                        egui::pos2(1.0, 1.0),
-                                    );
-                                    ui.painter().add(rs);
+                                } else {
+                                    paint_avatar_placeholder(ui, av_rect, &h.title, 3.0);
                                 }
                             }
                             // 名称：头像右 4px，固定宽 name_w，单行截断
@@ -408,7 +439,7 @@ impl HexApp {
                             );
                             ui.painter().rect_filled(
                                 badge,
-                                2.0,
+                                corner_f(2.0),
                                 Color32::from_rgba_unmultiplied(8, 16, 26, 220),
                             );
                             ui.painter().text(
@@ -425,7 +456,7 @@ impl HexApp {
                             );
                             let xresp = ui.interact(
                                 xr,
-                                egui::Id::new(("snipe_rm", id)),
+                                egui::Id::unique(("snipe_rm", id)),
                                 egui::Sense::click(),
                             );
                             let xc = if hovered {

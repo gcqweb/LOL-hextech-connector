@@ -14,7 +14,7 @@ impl HexApp {
             egui::pos2(title_bar_rect.max.x - right_w, title_bar_rect.min.y),
             title_bar_rect.max,
         );
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(6.0);
 
@@ -45,16 +45,18 @@ impl HexApp {
                 }
 
                 ui.add_space(6.0);
-                //↻重连：hover 微光蓝灰
-                if title_button(
+                // 置顶：hover 微光蓝灰，启用后图钉染金
+                if title_pin_button(
                     ui,
-                    "↻",
+                    self.settings.always_on_top,
                     Color32::from_gray(200),
                     Color32::from_rgb(40, 55, 70),
                 )
+                .on_hover_text("窗口置顶：非对局阶段保持最前，进入游戏自动让位")
                 .clicked()
                 {
-                    let _ = self.tx_to_backend.send(BackendMsg::ForceReconnect);
+                    self.settings.always_on_top = !self.settings.always_on_top;
+                    self.trigger_save();
                 }
                             
                 // 统一状态按钮 - 根据状态显示不同文字和颜色
@@ -85,12 +87,15 @@ impl HexApp {
                     }
                 };
                             
-                let status_btn = egui::Button::new(
-                    egui::RichText::new(btn_text).color(text_color)
-                ).fill(btn_color).rounding(4.0)
-                .stroke(egui::Stroke::new(1.0, btn_color.gamma_multiply(1.8)));
-                            
-                if ui.add(status_btn).clicked() {
+                let status_btn = title_status_button(
+                    ui,
+                    btn_text,
+                    btn_color,
+                    text_color,
+                    64.0,
+                );
+
+                if status_btn.clicked() {
                     if !self.connected {
                         // 未连接时启动客户端
                         // let _ = self.tx_to_backend.send(BackendMsg::LaunchClient);
@@ -131,10 +136,10 @@ impl HexApp {
         let sr_gap = 6.0;
         let sr_cap_w = (self.content_w - sr_label_w - 2.0 * sr_gap) * 0.5;
         // 不使用 ScrollArea：窗口高度自适应内容，垂直滚动条完全不需要
-        let frame_style = egui::Frame::none()
+        let frame_style = egui::Frame::new()
                 .fill(Color32::from_rgb(10, 25, 40)) // Slightly lighter blue for cards
-                .inner_margin(6.0)
-                .rounding(4.0)
+                .inner_margin(5.0)
+                .corner_radius(corner(4))
                 .stroke(egui::Stroke::new(1.0, Color32::from_rgb(120, 90, 40)));
 
             frame_style.show(ui, |ui| {
@@ -172,14 +177,26 @@ impl HexApp {
                             ui.add_space(gap * 0.5);
                             ui.spacing_mut().item_spacing.x = gap;
                             for h in chunk {
-                                if let Some(texture) = self.get_image(ctx, &h.image_name) {
+                                let clicked = if let Some(texture) =
+                                    self.get_image(ctx, &h.image_name)
+                                {
                                     let img = egui::Image::new(&texture)
                                         .fit_to_exact_size(Vec2::splat(img_size));
-                                    if ui.add(egui::Button::image(img)).clicked() {
-                                        let _ = self
-                                            .tx_to_backend
-                                            .send(BackendMsg::SwapChamp(h.id));
-                                    }
+                                    ui.add(egui::Button::image(img)).clicked()
+                                } else {
+                                    // 头像未就绪（下载中/离线）时仍占满槽位，避免整行塌陷出空洞
+                                    ui.add(
+                                        egui::Button::new(
+                                            egui::RichText::new(hero_initial(&h.title))
+                                                .size((img_size * 0.42).max(11.0))
+                                                .color(Color32::from_gray(150)),
+                                        )
+                                        .min_size(egui::vec2(item_w, img_size + 2.0 * pad.y)),
+                                    )
+                                    .clicked()
+                                };
+                                if clicked {
+                                    let _ = self.tx_to_backend.send(BackendMsg::SwapChamp(h.id));
                                 }
                             }
                         });
@@ -256,40 +273,53 @@ impl HexApp {
                         self.trigger_save();
                         let _ = self.tx_to_backend.send(BackendMsg::UpdateRank);
                     }
-                    egui::ComboBox::from_id_salt("tier")
-                        .width(118.0)
-                        .selected_text(
-                            TIER_MAP
-                                .iter()
-                                .find(|(k, _)| *k == self.settings.spoof_tier)
-                                .map(|(_, v)| *v)
-                                .unwrap_or(&self.settings.spoof_tier),
-                        )
-                        .show_ui(ui, |ui| {
-                            for (k, v) in TIER_MAP {
-                                if ui
-                                    .selectable_value(&mut self.settings.spoof_tier, k.to_string(), v)
-                                    .clicked()
-                                {
-                                    self.trigger_save();
-                                    let _ = self.tx_to_backend.send(BackendMsg::UpdateRank);
+                    with_input_border(ui, |ui| {
+                        egui::ComboBox::from_id_salt("tier")
+                            .width(118.0)
+                            // 不限高：9 个段位一次全部列出，不出现滚动条
+                            .height(f32::INFINITY)
+                            .selected_text(
+                                TIER_MAP
+                                    .iter()
+                                    .find(|(k, _)| *k == self.settings.spoof_tier)
+                                    .map(|(_, v)| *v)
+                                    .unwrap_or(&self.settings.spoof_tier),
+                            )
+                            .show_ui(ui, |ui| {
+                                for (k, v) in TIER_MAP {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.settings.spoof_tier,
+                                            k.to_string(),
+                                            v,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.trigger_save();
+                                        let _ = self.tx_to_backend.send(BackendMsg::UpdateRank);
+                                    }
                                 }
-                            }
-                        });
-                    egui::ComboBox::from_id_salt("div")
-                        .width(50.0)
-                        .selected_text(&self.settings.spoof_div)
-                        .show_ui(ui, |ui| {
-                            for d in ["IV", "III", "II", "I"] {
-                                if ui
-                                    .selectable_value(&mut self.settings.spoof_div, d.to_string(), d)
-                                    .clicked()
-                                {
-                                    self.trigger_save();
-                                    let _ = self.tx_to_backend.send(BackendMsg::UpdateRank);
+                            });
+                        egui::ComboBox::from_id_salt("div")
+                            .width(50.0)
+                            .height(f32::INFINITY)
+                            .selected_text(&self.settings.spoof_div)
+                            .show_ui(ui, |ui| {
+                                for d in ["IV", "III", "II", "I"] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.settings.spoof_div,
+                                            d.to_string(),
+                                            d,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.trigger_save();
+                                        let _ = self.tx_to_backend.send(BackendMsg::UpdateRank);
+                                    }
                                 }
-                            }
-                        });
+                            });
+                    });
                 });
                 // 隐身挂机：单一复选框直接控制并持久化；不受暂停接管影响
                 ui.horizontal(|ui| {
@@ -400,7 +430,12 @@ impl HexApp {
                             egui::Align2::CENTER_CENTER,
                             h,
                             header_font.clone(),
-                            Color32::from_gray(150),
+                            // 禁用列表头与红框呼应
+                            if h == "禁用" {
+                                Color32::from_rgb(224, 108, 117)
+                            } else {
+                                Color32::from_gray(150)
+                            },
                         );
                     }
                 });
@@ -432,6 +467,7 @@ impl HexApp {
                             self.picker_anchor = r;
                             self.picker_query.clear();
                             self.picker_highlight = 0;
+                            self.picker_key_nav = false;
                             self.refresh_picker_results();
                         }
                         if let Some(r) =
@@ -441,6 +477,7 @@ impl HexApp {
                             self.picker_anchor = r;
                             self.picker_query.clear();
                             self.picker_highlight = 0;
+                            self.picker_key_nav = false;
                             self.refresh_picker_results();
                         }
                     });

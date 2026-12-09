@@ -50,6 +50,9 @@ pub struct Settings {
     /// 极简微缩模式：双击顶部标题栏切换，仅保留 4 个高频硬开关与条件板凳席
     #[serde(default)]
     pub micro_mode: bool,
+    /// 窗口置顶：非游戏阶段保持在最前；进入游戏自动让位，避免遮挡全屏对局
+    #[serde(default)]
+    pub always_on_top: bool,
 }
 
 impl Default for Settings {
@@ -78,6 +81,7 @@ impl Default for Settings {
             show_log: false,
             window_pos: None,
             micro_mode: false,
+            always_on_top: false,
         }
     }
 }
@@ -92,7 +96,6 @@ pub enum GuiMsg {
     Log(String),
     Status(bool),
     BenchUpdate(Vec<i32>),
-    LoadedData(String),
     /// 准备检查状态 (是否在准备检查中)
     ReadyCheckState(bool),
     /// 游戏阶段更新

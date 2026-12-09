@@ -6,9 +6,11 @@ use reqwest::Client;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use sysinfo::{ProcessesToUpdate, System};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-use crate::lcu::{find_lcu_process, lcu_request, set_invisible, spoof_rank, update_data};
+use crate::lcu::{
+    find_lcu_process, lcu_request, prefetch_avatars, refresh_champions, set_invisible, spoof_rank,
+};
 use crate::models::{ActionState, BackendMsg, GuiMsg, Hero, LcuConnection};
 use crate::utils::{load_settings, save_settings_to_disk};
 
@@ -38,13 +40,25 @@ pub async fn run_backend(
     let mut last_bench_ids: Vec<i32> = Vec::new();
     // 隐身漂移复查计时：None 表示下一 tick 立即复查（连接/阶段切换后）。
     let mut invis_check: Option<Instant> = None;
+    // 上一 tick 是否处于游戏中，用于只在进出游戏时切换进程优先级
+    let mut was_in_game = false;
 
     // Action Tracking (ActionID -> State)
     let mut handled_actions: HashMap<i64, ActionState> = HashMap::new();
 
-    tx.send(GuiMsg::LoadedData("检查数据...".into())).unwrap();
-    update_data(&client, &shared_heroes).await;
-    tx.send(GuiMsg::LoadedData("数据就绪".into())).unwrap();
+    // 英雄数据已在 main 中从本地 JSON 同步载入；这里只在后台检查官方版本，
+    // 版本变了才重新下载，并顺带预取缺失头像。连接检测与抢人逻辑都不必等网络。
+    {
+        let client = client.clone();
+        let heroes = shared_heroes.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            if refresh_champions(&client, &heroes).await {
+                let _ = tx.send(GuiMsg::Log("英雄数据已更新".into()));
+            }
+            prefetch_avatars(&client, &heroes).await;
+        });
+    }
 
     loop {
         // 1. Process Messages
@@ -111,9 +125,18 @@ pub async fn run_backend(
 
         // 2. Connection Handling
         if connection.is_none() {
-            // Re-initialize System to ensure we capture newly started processes correctly
-            let mut sys = System::new_all();
-            sys.refresh_processes(ProcessesToUpdate::All, true);
+            // 只枚举进程并读取命令行（端口 / token 就在命令行里）。
+            // System::new_all() 会连带刷新磁盘 / 网络 / 组件 / 用户，1 秒一次纯属浪费。
+            let Ok(mut sys) = System::new() else {
+                tx.send(GuiMsg::Status(false)).unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            };
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+            );
             match find_lcu_process(&sys) {
                 Some((port, token)) => {
                     let auth = format!(
@@ -204,6 +227,13 @@ pub async fn run_backend(
 
         // 4. Phase Specific Logic
         let mut loop_delay = Duration::from_secs(2);
+        // 游戏中没有任何需要抢时间的动作：拉长轮询间隔、降低隐身复查频率，
+        // 并把自身进程优先级降到"低于正常"，把 CPU / 内存带宽让给游戏本体。
+        let in_game = matches!(phase.as_str(), "InProgress" | "GameStart");
+        if in_game != was_in_game {
+            was_in_game = in_game;
+            crate::utils::set_low_priority(in_game);
+        }
 
         match phase.as_str() {
             "ReadyCheck" => {
@@ -237,15 +267,22 @@ pub async fn run_backend(
             "Lobby" => {
                 handle_lobby(&client, &conn, &settings, &tx, &mut queue_timer).await;
             }
+            "InProgress" | "GameStart" => {
+                loop_delay = Duration::from_secs(10);
+            }
             _ => {}
         }
 
         // 隐身持续生效：客户端会在回大厅 / 重建房间 / 聊天重连时把 availability
         // 重置为 chat，导致游戏结束后"掉隐身"。周期检测漂移并重新置 offline；
         // 阶段切换后 invis_check=None 会立即复查。不受暂停接管影响。
-        if settings.invisible
-            && invis_check.map_or(true, |t| t.elapsed() >= Duration::from_secs(3))
-        {
+        // 游戏中客户端不会重置在线状态，30 秒复查一次即可。
+        let invis_interval = if in_game {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(3)
+        };
+        if settings.invisible && invis_check.map_or(true, |t| t.elapsed() >= invis_interval) {
             invis_check = Some(Instant::now());
             enforce_invisible(&client, &conn, &tx).await;
         }
